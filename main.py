@@ -18,7 +18,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
 ROOT = Path(__file__).resolve().parent
-DB_PATH = Path(os.getenv("SEGUE_DB_PATH", str(ROOT / "segue_coleta.db")))
+DEFAULT_DB_PATH = Path("/tmp/segue_coleta.db") if os.getenv("VERCEL") == "1" else ROOT / "segue_coleta.db"
+DB_PATH = Path(os.getenv("SEGUE_DB_PATH", str(DEFAULT_DB_PATH)))
 TOKEN_SECRET = os.getenv("SEGUE_TOKEN_SECRET", "local-development-change-before-deploy").encode()
 ROLES = {"usuario", "motorista", "adm"}
 
@@ -242,6 +243,11 @@ def get_route(con: sqlite3.Connection, route_id: int) -> dict[str, Any] | None:
     return {"id": row["id"], "nome": row["name"], "bairro": row["neighborhood"],
             "ruas": json.loads(row["streets"]), "dias_semana": json.loads(row["weekdays"]),
             "horario": row["schedule"], "motorista_id": row["driver_id"], "ativo": bool(row["active"])}
+
+
+@app.get("/")
+def root():
+    return {"status": "ok", "api": "Segue Coleta", "docs": "/docs", "health": "/health"}
 
 
 @app.get("/health")
