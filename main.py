@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -19,8 +20,10 @@ from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
+from vercel.blob import AsyncBlobClient, BlobClient
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi.responses import Response, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -30,6 +33,73 @@ DEFAULT_DB_PATH = Path("/tmp/segue_coleta.db") if os.getenv("VERCEL") == "1" els
 DB_PATH = Path(os.getenv("SEGUE_DB_PATH", str(DEFAULT_DB_PATH)))
 TOKEN_SECRET = os.getenv("SEGUE_TOKEN_SECRET", "local-development-change-before-deploy").encode()
 ROLES = {"usuario", "motorista", "adm"}
+MAX_SPECIAL_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+def save_special_image(image_value: str, request_id: int, *, enforce_size_limit: bool = True) -> str:
+    """Save image bytes to private Vercel Blob and return its database reference."""
+    value = (image_value or "").strip()
+    if not value:
+        return ""
+    if value.startswith("blob:"):
+        return value
+    mime = "image/jpeg"
+    if "," in value and value[:value.index(",")].lower().startswith("data:image/"):
+        header, value = value.split(",", 1)
+        mime = header[5:].split(";", 1)[0].lower()
+    try:
+        content = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=422, detail="A imagem enviada n?o est? em Base64 v?lido")
+    if not content:
+        return ""
+    if enforce_size_limit and len(content) > MAX_SPECIAL_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Cada imagem pode ter no m?ximo 5 MB")
+    signatures = {
+        "image/jpeg": content.startswith(b"\xff\xd8\xff"),
+        "image/png": content.startswith(b"\x89PNG\r\n\x1a\n"),
+        "image/gif": content.startswith((b"GIF87a", b"GIF89a")),
+        "image/webp": len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP",
+    }
+    if mime not in signatures or not signatures[mime]:
+        detected = next((kind for kind, matches in signatures.items() if matches), None)
+        if detected is None:
+            raise HTTPException(status_code=415, detail="Envie uma imagem JPEG, PNG, GIF ou WebP")
+        mime = detected
+    extension = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}[mime]
+    pathname = f"special-collections/{request_id}.{secrets.token_hex(12)}.{extension}"
+    try:
+        blob = BlobClient().put(pathname, content, access="private", content_type=mime)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="N?o foi poss?vel armazenar a imagem no Vercel Blob") from exc
+    return f"blob:{blob.pathname}"
+
+
+async def image_response(image_data: str) -> Response:
+    """Serve private Blob images or images saved by older app versions."""
+    if not image_data:
+        raise HTTPException(status_code=404, detail="Imagem n?o encontrada")
+    if image_data.startswith("blob:"):
+        pathname = image_data[5:]
+        if not pathname.startswith("special-collections/"):
+            raise HTTPException(status_code=404, detail="Imagem n?o encontrada")
+        try:
+            result = await AsyncBlobClient().get(pathname, access="private")
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="N?o foi poss?vel carregar a imagem") from exc
+        if result is None or result.status_code != 200 or result.stream is None:
+            raise HTTPException(status_code=404, detail="Imagem n?o encontrada")
+        return StreamingResponse(result.stream, media_type=result.blob.content_type or "application/octet-stream", headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+    value = image_data
+    mime = "image/jpeg"
+    if value.startswith("data:image/") and "," in value:
+        header, value = value.split(",", 1)
+        mime = header[5:].split(";", 1)[0]
+    try:
+        content = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=404, detail="Imagem n?o encontrada")
+    return Response(content, media_type=mime, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 class CompatRow(dict):
@@ -767,32 +837,80 @@ def list_special_requests(user: sqlite3.Row = Depends(current_user)):
             rows = con.execute("SELECT s.*,u.name AS citizen_name,u.phone FROM special_requests s JOIN users u ON u.id=s.user_id ORDER BY s.created_at DESC").fetchall()
         else:
             rows = con.execute("SELECT * FROM special_requests WHERE user_id=? ORDER BY created_at DESC", (user["id"],)).fetchall()
-    return [dict(row) for row in rows]
+    result = []
+    for row in rows:
+        item = dict(row)
+        image_data = item.get("image_data") or ""
+        # Migrate legacy Base64 records lazily after the private store is connected.
+        if image_data and not image_data.startswith("blob:") and os.getenv("BLOB_READ_WRITE_TOKEN"):
+            try:
+                image_ref = save_special_image(image_data, int(item["id"]), enforce_size_limit=False)
+                with db() as con:
+                    con.execute("UPDATE special_requests SET image_data=? WHERE id=? AND image_data=?", (image_ref, item["id"], image_data))
+                item["image_data"] = image_ref
+            except HTTPException:
+                # Keep the legacy image usable if a one-off migration fails.
+                pass
+        result.append(item)
+    return result
+
+
+@app.get("/special-collections/{request_id}/image")
+async def get_special_request_image(request_id: int, user: sqlite3.Row = Depends(current_user)):
+    with db() as con:
+        row = con.execute("SELECT user_id,image_data FROM special_requests WHERE id=?", (request_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Imagem n?o encontrada")
+    if user["role"] != "adm" and int(row["user_id"]) != int(user["id"]):
+        raise HTTPException(status_code=403, detail="Voc? n?o tem acesso a esta imagem")
+    return await image_response(row["image_data"])
 
 
 @app.post("/special-collections", status_code=201)
 def create_special_request(data: SpecialRequestInput, user: sqlite3.Row = Depends(require_role("usuario"))):
+    image_ref = save_special_image(data.imagem_base64, 0)
     timestamp = now()
     with db() as con:
         cur = con.execute("INSERT INTO special_requests(user_id,description,address,image_data,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-            (user["id"], data.descricao, data.endereco, data.imagem_base64, timestamp, timestamp))
+            (user["id"], data.descricao, data.endereco, image_ref, timestamp, timestamp))
         return dict(con.execute("SELECT * FROM special_requests WHERE id=?", (cur.lastrowid,)).fetchone())
 
 
 @app.put("/special-collections/{request_id}")
 def edit_special_request(request_id: int, data: SpecialRequestEdit, user: sqlite3.Row = Depends(require_role("usuario"))):
     with db() as con:
-        cur = con.execute("UPDATE special_requests SET description=?,address=?,image_data=?,updated_at=? WHERE id=? AND user_id=? AND status='recebida'",
-            (data.descricao, data.endereco, data.imagem_base64, now(), request_id, user["id"]))
-        if not cur.rowcount: raise HTTPException(status_code=404, detail="Pedido não encontrado ou já está em atendimento")
-        return dict(con.execute("SELECT * FROM special_requests WHERE id=?", (request_id,)).fetchone())
+        existing = con.execute("SELECT * FROM special_requests WHERE id=? AND user_id=? AND status='recebida'", (request_id, user["id"])).fetchone()
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Pedido n?o encontrado ou j? est? em atendimento")
+    old_image = existing["image_data"] or ""
+    image_ref = old_image
+    if data.imagem_base64 and data.imagem_base64 != old_image:
+        image_ref = save_special_image(data.imagem_base64, request_id)
+    with db() as con:
+        con.execute("UPDATE special_requests SET description=?,address=?,image_data=?,updated_at=? WHERE id=? AND user_id=? AND status='recebida'",
+            (data.descricao, data.endereco, image_ref, now(), request_id, user["id"]))
+        row = con.execute("SELECT * FROM special_requests WHERE id=?", (request_id,)).fetchone()
+    if old_image.startswith("blob:") and old_image != image_ref:
+        try:
+            BlobClient().delete(old_image[5:])
+        except Exception:
+            pass
+    return dict(row)
 
 
 @app.delete("/special-collections/{request_id}", status_code=204)
 def delete_special_request(request_id: int, user: sqlite3.Row = Depends(require_role("usuario"))):
     with db() as con:
-        cur = con.execute("DELETE FROM special_requests WHERE id=? AND user_id=? AND status='recebida'", (request_id, user["id"]))
-        if not cur.rowcount: raise HTTPException(status_code=404, detail="Pedido não encontrado ou já está em atendimento")
+        row = con.execute("SELECT image_data FROM special_requests WHERE id=? AND user_id=? AND status='recebida'", (request_id, user["id"])).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Pedido n?o encontrado ou j? est? em atendimento")
+        con.execute("DELETE FROM special_requests WHERE id=? AND user_id=? AND status='recebida'", (request_id, user["id"]))
+    image_data = row["image_data"] or ""
+    if image_data.startswith("blob:"):
+        try:
+            BlobClient().delete(image_data[5:])
+        except Exception:
+            pass
 
 
 @app.patch("/special-collections/{request_id}")
