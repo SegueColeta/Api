@@ -679,6 +679,67 @@ def active_locations(_: sqlite3.Row = Depends(require_role("adm"))):
     return [{**dict(row), "route_geometry": json.loads(row["route_geometry"] or "[]")} for row in rows]
 
 
+_MATCHED_TRACK_CACHE: dict[int, tuple[int, list[list[float]]]] = {}
+
+def road_matched_geometry(run_id: int, rows: list[Any]) -> list[list[float]]:
+    raw = [[float(row["latitude"]), float(row["longitude"])] for row in rows]
+    if len(rows) < 2:
+        return raw
+    latest_id = int(rows[-1]["id"])
+    cached = _MATCHED_TRACK_CACHE.get(run_id)
+    if cached and cached[0] == latest_id:
+        return cached[1]
+
+    geometry: list[list[float]] = []
+    # OSRM's public matching endpoint accepts at most 100 GPS samples per request.
+    for start in range(0, len(rows) - 1, 99):
+        chunk = rows[start:start + 100]
+        if len(chunk) < 2:
+            continue
+        coordinates = ";".join(
+            f"{float(row['longitude']):.7f},{float(row['latitude']):.7f}" for row in chunk
+        )
+        radiuses = ";".join("15" for _ in chunk)
+        url = "https://router.project-osrm.org/match/v1/driving/" + coordinates + "?" + urllib.parse.urlencode({
+            "overview": "full",
+            "geometries": "geojson",
+            "steps": "false",
+            "radiuses": radiuses,
+        })
+        request = urllib.request.Request(url, headers={"User-Agent": "SegueColeta/1.0 (GPS road matching)"})
+        try:
+            with urllib.request.urlopen(request, timeout=12) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except Exception:
+            return raw
+        if result.get("code") != "Ok" or not result.get("matchings"):
+            return raw
+        for matching in result["matchings"]:
+            for lon, lat in matching["geometry"]["coordinates"]:
+                point = [round(float(lat), 7), round(float(lon), 7)]
+                if not geometry or geometry[-1] != point:
+                    geometry.append(point)
+
+    if len(geometry) < 2:
+        geometry = raw
+    _MATCHED_TRACK_CACHE[run_id] = (latest_id, geometry)
+    if len(_MATCHED_TRACK_CACHE) > 64:
+        _MATCHED_TRACK_CACHE.pop(next(iter(_MATCHED_TRACK_CACHE)))
+    return geometry
+
+
+@app.get("/locations/matched/{run_id}")
+def matched_location_history(run_id: int, user: sqlite3.Row = Depends(current_user)):
+    with db() as con:
+        owned_run(con, run_id, user)
+        rows = con.execute(
+            "SELECT id,latitude,longitude,recorded_at FROM locations WHERE run_id=? ORDER BY recorded_at ASC,id ASC LIMIT 500",
+            (run_id,),
+        ).fetchall()
+    history = [dict(row) for row in rows]
+    return {"history": history, "geometry": road_matched_geometry(run_id, rows)}
+
+
 @app.get("/locations/history/{run_id}")
 def location_history(run_id: int, user: sqlite3.Row = Depends(current_user)):
     with db() as con:
