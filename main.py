@@ -124,7 +124,7 @@ def initialize() -> None:
         CREATE TABLE IF NOT EXISTS users (
           id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE COLLATE NOCASE,
           password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('usuario','motorista','adm')),
-          phone TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', vehicle TEXT NOT NULL DEFAULT '', cpf TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1,
+          phone TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', postal_code TEXT NOT NULL DEFAULT '', house_number TEXT NOT NULL DEFAULT '', vehicle TEXT NOT NULL DEFAULT '', cpf TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1,
           created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS routes (
@@ -169,6 +169,10 @@ def initialize() -> None:
                 con.execute("ALTER TABLE users ADD COLUMN vehicle TEXT NOT NULL DEFAULT ''")
             if "cpf" not in columns:
                 con.execute("ALTER TABLE users ADD COLUMN cpf TEXT NOT NULL DEFAULT ''")
+            if "postal_code" not in columns:
+                con.execute("ALTER TABLE users ADD COLUMN postal_code TEXT NOT NULL DEFAULT ''")
+            if "house_number" not in columns:
+                con.execute("ALTER TABLE users ADD COLUMN house_number TEXT NOT NULL DEFAULT ''")
             columns = {row["column_name"] for row in con.execute("SELECT column_name FROM information_schema.columns WHERE table_name='routes'").fetchall()}
         else:
             columns = {row["name"] for row in con.execute("PRAGMA table_info(users)").fetchall()}
@@ -176,6 +180,10 @@ def initialize() -> None:
                 con.execute("ALTER TABLE users ADD COLUMN vehicle TEXT NOT NULL DEFAULT ''")
             if "cpf" not in columns:
                 con.execute("ALTER TABLE users ADD COLUMN cpf TEXT NOT NULL DEFAULT ''")
+            if "postal_code" not in columns:
+                con.execute("ALTER TABLE users ADD COLUMN postal_code TEXT NOT NULL DEFAULT ''")
+            if "house_number" not in columns:
+                con.execute("ALTER TABLE users ADD COLUMN house_number TEXT NOT NULL DEFAULT ''")
             columns = {row["name"] for row in con.execute("PRAGMA table_info(routes)").fetchall()}
         if "geometry" not in columns:
             con.execute("ALTER TABLE routes ADD COLUMN geometry TEXT NOT NULL DEFAULT '[]'")
@@ -292,7 +300,7 @@ def read_token(token: str) -> int:
 
 def public_user(row: sqlite3.Row) -> dict[str, Any]:
     return {"id": row["id"], "nome": row["name"], "email": row["email"], "cpf": row["cpf"], "tipo": row["role"],
-            "telefone": row["phone"], "endereco": row["address"], "ativo": bool(row["active"]),
+            "telefone": row["phone"], "endereco": row["address"], "cep": row["postal_code"], "numero": row["house_number"], "ativo": bool(row["active"]),
             "caminhao": row["vehicle"],
             "criado_em": row["created_at"]}
 
@@ -314,6 +322,8 @@ class Register(BaseModel):
     senha: str = Field(min_length=8, max_length=128)
     telefone: str = Field(default="", max_length=40)
     endereco: str = Field(default="", max_length=300)
+    cep: str = Field(default="", max_length=12)
+    numero: str = Field(default="", max_length=20)
 
 
 class Login(BaseModel):
@@ -328,6 +338,8 @@ class ProfileUpdate(BaseModel):
     senha: str | None = Field(default=None, min_length=8, max_length=128)
     telefone: str | None = Field(default=None, max_length=40)
     endereco: str | None = Field(default=None, max_length=300)
+    cep: str | None = Field(default=None, max_length=12)
+    numero: str | None = Field(default=None, max_length=20)
     caminhao: str | None = Field(default=None, max_length=120)
 
 
@@ -432,8 +444,8 @@ def health():
 def register(data: Register):
     try:
         with db() as con:
-            cur = con.execute("INSERT INTO users(name,email,password_hash,role,phone,address,cpf,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                (data.nome.strip(), data.email.strip().lower(), hash_password(data.senha), "usuario", data.telefone, data.endereco, re.sub(r"\D", "", data.cpf), now()))
+            cur = con.execute("INSERT INTO users(name,email,password_hash,role,phone,address,postal_code,house_number,cpf,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (data.nome.strip(), data.email.strip().lower(), hash_password(data.senha), "usuario", data.telefone, data.endereco, re.sub(r"\D", "", data.cep), data.numero.strip(), re.sub(r"\D", "", data.cpf), now()))
             if not re.sub(r"\D", "", data.cpf):
                 con.execute("UPDATE users SET cpf=? WHERE id=?", (test_cpf(cur.lastrowid), cur.lastrowid))
             row = con.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
@@ -461,7 +473,7 @@ def me(user: sqlite3.Row = Depends(current_user)):
 @app.patch("/auth/me")
 def update_me(data: ProfileUpdate, user: sqlite3.Row = Depends(current_user)):
     values = data.model_dump(exclude_unset=True)
-    fields = {"nome": "name", "email": "email", "cpf": "cpf", "senha": "password_hash", "telefone": "phone", "endereco": "address", "caminhao": "vehicle"}
+    fields = {"nome": "name", "email": "email", "cpf": "cpf", "senha": "password_hash", "telefone": "phone", "endereco": "address", "cep": "postal_code", "numero": "house_number", "caminhao": "vehicle"}
     updates = []
     params: list[Any] = []
     for key, value in values.items():
@@ -492,8 +504,8 @@ def create_access(data: AccessCreate, _: sqlite3.Row = Depends(require_role("adm
         raise HTTPException(status_code=422, detail="Perfil inválido")
     try:
         with db() as con:
-            cur = con.execute("INSERT INTO users(name,email,password_hash,role,phone,address,vehicle,cpf,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            (data.nome.strip(), data.email.strip().lower(), hash_password(data.senha), data.tipo, data.telefone, data.endereco, data.caminhao, re.sub(r"\D", "", data.cpf), now()))
+            cur = con.execute("INSERT INTO users(name,email,password_hash,role,phone,address,postal_code,house_number,vehicle,cpf,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (data.nome.strip(), data.email.strip().lower(), hash_password(data.senha), data.tipo, data.telefone, data.endereco, re.sub(r"\D", "", data.cep), data.numero.strip(), data.caminhao, re.sub(r"\D", "", data.cpf), now()))
             if not re.sub(r"\D", "", data.cpf):
                 con.execute("UPDATE users SET cpf=? WHERE id=?", (test_cpf(cur.lastrowid), cur.lastrowid))
             row = con.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
@@ -511,7 +523,7 @@ def update_access(user_id: int, data: AccessUpdate, admin: sqlite3.Row = Depends
         values = data.model_dump(exclude_unset=True)
         tipo = values.pop("tipo", None)
         ativo = values.pop("ativo", None)
-        fields = {"nome": "name", "email": "email", "cpf": "cpf", "senha": "password_hash", "telefone": "phone", "endereco": "address", "caminhao": "vehicle"}
+        fields = {"nome": "name", "email": "email", "cpf": "cpf", "senha": "password_hash", "telefone": "phone", "endereco": "address", "cep": "postal_code", "numero": "house_number", "caminhao": "vehicle"}
         sets, params = [], []
         for key, value in values.items():
             sets.append(f"{fields[key]}=?")
