@@ -5,46 +5,131 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
+import unicodedata
+import urllib.parse
+import urllib.request
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import psycopg
+from psycopg.rows import dict_row
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
 ROOT = Path(__file__).resolve().parent
+DATABASE_URL = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL")
 DEFAULT_DB_PATH = Path("/tmp/segue_coleta.db") if os.getenv("VERCEL") == "1" else ROOT / "segue_coleta.db"
 DB_PATH = Path(os.getenv("SEGUE_DB_PATH", str(DEFAULT_DB_PATH)))
 TOKEN_SECRET = os.getenv("SEGUE_TOKEN_SECRET", "local-development-change-before-deploy").encode()
 ROLES = {"usuario", "motorista", "adm"}
 
 
-def db() -> sqlite3.Connection:
-    connection = sqlite3.connect(DB_PATH, timeout=10)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+class CompatRow(dict):
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return tuple(self.values())[key]
+        return super().__getitem__(key)
+
+
+class CompatCursor:
+    def __init__(self, cursor=None, lastrowid=None):
+        self.cursor = cursor
+        self.lastrowid = lastrowid
+        self.rowcount = cursor.rowcount if cursor else -1
+
+    def fetchone(self):
+        row = self.cursor.fetchone() if self.cursor else None
+        return CompatRow(row) if row is not None and not isinstance(row, sqlite3.Row) else row
+
+    def fetchall(self):
+        rows = self.cursor.fetchall() if self.cursor else []
+        return [CompatRow(row) for row in rows] if rows and not isinstance(rows[0], sqlite3.Row) else rows
+
+
+class CompatConnection:
+    def __init__(self, connection):
+        self.connection = connection
+        self.postgres = not isinstance(connection, sqlite3.Connection)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type:
+            self.connection.rollback()
+        else:
+            self.connection.commit()
+        self.connection.close()
+
+    def execute(self, sql, params=()):
+        if not self.postgres:
+            return self.connection.execute(sql, params)
+        if sql.lstrip().upper().startswith("PRAGMA"):
+            return CompatCursor()
+        ignore_conflict = sql.lstrip().upper().startswith("INSERT OR IGNORE INTO")
+        query = sql.replace(" COLLATE NOCASE", "")
+        query = query.replace("INSERT OR IGNORE INTO", "INSERT INTO")
+        query = query.replace("?", "%s")
+        insert = query.lstrip().upper().startswith("INSERT INTO")
+        if ignore_conflict:
+            query = query.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+        wants_id = insert and " RETURNING " not in query.upper()
+        if wants_id:
+            query += " RETURNING id"
+        try:
+            cursor = self.connection.execute(query, params)
+        except psycopg.errors.UniqueViolation as exc:
+            raise sqlite3.IntegrityError(str(exc)) from exc
+        lastrowid = None
+        if wants_id and cursor.rowcount:
+            returned = cursor.fetchone()
+            lastrowid = returned["id"] if returned else None
+        return CompatCursor(cursor, lastrowid)
+
+    def executescript(self, script):
+        result = CompatCursor()
+        for statement in script.split(";"):
+            if statement.strip():
+                statement = re.sub(r"\bINTEGER\s+PRIMARY\s+KEY\b", "SERIAL PRIMARY KEY", statement, flags=re.I)
+                statement = statement.replace(" UNIQUE COLLATE NOCASE", " UNIQUE")
+                result = self.execute(statement)
+        return result
+
+
+def db():
+    if DATABASE_URL:
+        connection = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10)
+    else:
+        connection = sqlite3.connect(DB_PATH, timeout=10)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+    return CompatConnection(connection)
 
 
 def initialize() -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if not DATABASE_URL:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with db() as con:
-        con.execute("PRAGMA journal_mode = WAL")
+        if not DATABASE_URL:
+            con.execute("PRAGMA journal_mode = WAL")
         con.executescript("""
         CREATE TABLE IF NOT EXISTS users (
           id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE COLLATE NOCASE,
           password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('usuario','motorista','adm')),
-          phone TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', vehicle TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1,
+          phone TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', vehicle TEXT NOT NULL DEFAULT '', cpf TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1,
           created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS routes (
           id INTEGER PRIMARY KEY, name TEXT NOT NULL, neighborhood TEXT NOT NULL DEFAULT '',
-          streets TEXT NOT NULL DEFAULT '[]', weekdays TEXT NOT NULL DEFAULT '[]', schedule TEXT NOT NULL DEFAULT '',
+          streets TEXT NOT NULL DEFAULT '[]', geometry TEXT NOT NULL DEFAULT '[]', weekdays TEXT NOT NULL DEFAULT '[]', schedule TEXT NOT NULL DEFAULT '',
           driver_id INTEGER REFERENCES users(id) ON DELETE SET NULL, active INTEGER NOT NULL DEFAULT 1,
           created_at TEXT NOT NULL
         );
@@ -72,17 +157,96 @@ def initialize() -> None:
         CREATE INDEX IF NOT EXISTS idx_locations_run_date ON locations(run_id, recorded_at);
         CREATE INDEX IF NOT EXISTS idx_special_user ON special_requests(user_id, created_at);
         CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at);
+        CREATE TABLE IF NOT EXISTS support_messages (
+          id INTEGER PRIMARY KEY, thread_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, body TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_support_thread ON support_messages(thread_user_id, created_at);
         """)
-        columns = {row["name"] for row in con.execute("PRAGMA table_info(users)").fetchall()}
-        if "vehicle" not in columns:
-            con.execute("ALTER TABLE users ADD COLUMN vehicle TEXT NOT NULL DEFAULT ''")
+        if DATABASE_URL:
+            columns = {row["column_name"] for row in con.execute("SELECT column_name FROM information_schema.columns WHERE table_name='users'").fetchall()}
+            if "vehicle" not in columns:
+                con.execute("ALTER TABLE users ADD COLUMN vehicle TEXT NOT NULL DEFAULT ''")
+            if "cpf" not in columns:
+                con.execute("ALTER TABLE users ADD COLUMN cpf TEXT NOT NULL DEFAULT ''")
+            columns = {row["column_name"] for row in con.execute("SELECT column_name FROM information_schema.columns WHERE table_name='routes'").fetchall()}
+        else:
+            columns = {row["name"] for row in con.execute("PRAGMA table_info(users)").fetchall()}
+            if "vehicle" not in columns:
+                con.execute("ALTER TABLE users ADD COLUMN vehicle TEXT NOT NULL DEFAULT ''")
+            if "cpf" not in columns:
+                con.execute("ALTER TABLE users ADD COLUMN cpf TEXT NOT NULL DEFAULT ''")
+            columns = {row["name"] for row in con.execute("PRAGMA table_info(routes)").fetchall()}
+        if "geometry" not in columns:
+            con.execute("ALTER TABLE routes ADD COLUMN geometry TEXT NOT NULL DEFAULT '[]'")
+        for row in con.execute("SELECT id FROM users WHERE cpf IS NULL OR TRIM(cpf)=''").fetchall():
+            cpf = test_cpf(int(row["id"]))
+            con.execute("UPDATE users SET cpf=? WHERE id=?", (cpf, row["id"]))
+        con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_cpf_unique ON users(cpf) WHERE cpf <> ''")
+        if DATABASE_URL:
+            # Explicit IDs may be imported during migration. Keep SERIAL counters above existing rows.
+            for table in ("users", "routes", "collection_runs", "locations", "special_requests", "notifications", "support_messages"):
+                con.execute(
+                    f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
+                    f"COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM {table}"
+                )
         email = os.getenv("SEGUE_INITIAL_ADMIN_EMAIL", "").strip().lower()
         password = os.getenv("SEGUE_INITIAL_ADMIN_PASSWORD", "")
         if email and password and not con.execute("SELECT 1 FROM users WHERE role='adm' LIMIT 1").fetchone():
-            con.execute(
-                "INSERT OR IGNORE INTO users(name,email,password_hash,role,created_at) VALUES(?,?,?,?,?)",
-                ("Administrador", email, hash_password(password), "adm", now()),
-            )
+            con.execute("INSERT OR IGNORE INTO users(name,email,password_hash,role,created_at) VALUES(?,?,?,?,?)",
+                ("Administrador", email, hash_password(password), "adm", now()))
+
+def test_cpf(seed: int) -> str:
+    base = f"{(100000000 + seed) % 1_000_000_000:09d}"
+    digits = [int(char) for char in base]
+    first = sum(value * weight for value, weight in zip(digits, range(10, 1, -1))) % 11
+    first = 0 if first < 2 else 11 - first
+    second = sum(value * weight for value, weight in zip(digits + [first], range(11, 1, -1))) % 11
+    second = 0 if second < 2 else 11 - second
+    return base + str(first) + str(second)
+
+
+def plan_route_geometry(streets: list[str], neighborhood: str = "") -> list[list[float]]:
+    if len(streets) < 2:
+        raise HTTPException(status_code=422, detail="Informe pelo menos duas ruas para calcular o trajeto vi?rio")
+
+    def geocode(query: str):
+        url = "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode({"q": query, "format": "jsonv2", "limit": 1})
+        request = urllib.request.Request(url, headers={"User-Agent": "SegueColeta/1.0 (route planning)"})
+        try:
+            with urllib.request.urlopen(request, timeout=8) as response:
+                results = json.loads(response.read().decode("utf-8"))
+            if results:
+                return float(results[0]["lat"]), float(results[0]["lon"])
+        except Exception:
+            return None
+        return None
+
+    points = []
+    for index, street in enumerate(streets):
+        clean_street = street.strip()
+        query = f"{clean_street}, {neighborhood}, Garanhuns, Pernambuco, Brazil" if neighborhood else f"{clean_street}, Garanhuns, Pernambuco, Brazil"
+        point = geocode(query)
+        if point is None:
+            point = geocode(f"{clean_street}, Garanhuns, Pernambuco, Brazil")
+        if point is None:
+            raise HTTPException(status_code=422, detail=f"N?o encontrei a rua '{clean_street}' no mapa de Garanhuns")
+        points.append(point)
+        if index < len(streets) - 1:
+            time.sleep(1.05)
+
+    coordinates = ";".join(f"{lon:.7f},{lat:.7f}" for lat, lon in points)
+    url = f"https://router.project-osrm.org/route/v1/driving/{coordinates}?overview=full&geometries=geojson&steps=false&continue_straight=true"
+    request = urllib.request.Request(url, headers={"User-Agent": "SegueColeta/1.0 (route planning)"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="N?o foi poss?vel calcular a rota pelas ruas. Tente novamente.") from exc
+    if result.get("code") != "Ok" or not result.get("routes"):
+        raise HTTPException(status_code=422, detail="N?o foi poss?vel encontrar um caminho dirig?vel entre essas ruas")
+    coordinates = result["routes"][0]["geometry"]["coordinates"]
+    return [[round(float(lat), 7), round(float(lon), 7)] for lon, lat in coordinates]
 
 
 def now() -> str:
@@ -109,7 +273,7 @@ def b64(data: bytes) -> str:
 
 
 def create_token(user_id: int) -> str:
-    payload = b64(json.dumps({"sub": user_id, "exp": int(time.time()) + 60 * 60 * 24 * 14}).encode())
+    payload = b64(json.dumps({"sub": user_id, "exp": int(time.time()) + 60 * 60 * 24 * 3650}).encode())
     signature = b64(hmac.new(TOKEN_SECRET, payload.encode(), hashlib.sha256).digest())
     return f"{payload}.{signature}"
 
@@ -121,15 +285,13 @@ def read_token(token: str) -> int:
         if not hmac.compare_digest(signature, expected):
             raise ValueError("bad signature")
         decoded = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-        if decoded["exp"] < time.time():
-            raise ValueError("expired")
         return int(decoded["sub"])
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=401, detail="Sessão inválida ou expirada") from exc
 
 
 def public_user(row: sqlite3.Row) -> dict[str, Any]:
-    return {"id": row["id"], "nome": row["name"], "email": row["email"], "tipo": row["role"],
+    return {"id": row["id"], "nome": row["name"], "email": row["email"], "cpf": row["cpf"], "tipo": row["role"],
             "telefone": row["phone"], "endereco": row["address"], "ativo": bool(row["active"]),
             "caminhao": row["vehicle"],
             "criado_em": row["created_at"]}
@@ -148,6 +310,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 class Register(BaseModel):
     nome: str = Field(min_length=2, max_length=120)
     email: str = Field(min_length=3, max_length=180)
+    cpf: str = ""
     senha: str = Field(min_length=8, max_length=128)
     telefone: str = Field(default="", max_length=40)
     endereco: str = Field(default="", max_length=300)
@@ -161,9 +324,11 @@ class Login(BaseModel):
 class ProfileUpdate(BaseModel):
     nome: str | None = Field(default=None, min_length=2, max_length=120)
     email: str | None = Field(default=None, min_length=3, max_length=180)
+    cpf: str | None = None
     senha: str | None = Field(default=None, min_length=8, max_length=128)
     telefone: str | None = Field(default=None, max_length=40)
     endereco: str | None = Field(default=None, max_length=300)
+    caminhao: str | None = Field(default=None, max_length=120)
 
 
 class AccessCreate(Register):
@@ -181,6 +346,7 @@ class RouteInput(BaseModel):
     nome: str = Field(min_length=2, max_length=140)
     bairro: str = ""
     ruas: list[str] = []
+    geometria: list[list[float]] = []
     dias_semana: list[int] = []
     horario: str = ""
     motorista_id: int | None = None
@@ -217,6 +383,11 @@ class NotificationInput(BaseModel):
     usuario_id: int | None = None
 
 
+class SupportMessageInput(BaseModel):
+    mensagem: str = Field(min_length=1, max_length=4000)
+    usuario_id: int | None = None
+
+
 def current_user(authorization: str | None = Header(default=None)) -> sqlite3.Row:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Autenticação necessária")
@@ -241,7 +412,7 @@ def get_route(con: sqlite3.Connection, route_id: int) -> dict[str, Any] | None:
     if row is None:
         return None
     return {"id": row["id"], "nome": row["name"], "bairro": row["neighborhood"],
-            "ruas": json.loads(row["streets"]), "dias_semana": json.loads(row["weekdays"]),
+            "ruas": json.loads(row["streets"]), "geometria": json.loads(row["geometry"] or "[]"), "dias_semana": json.loads(row["weekdays"]),
             "horario": row["schedule"], "motorista_id": row["driver_id"], "ativo": bool(row["active"])}
 
 
@@ -254,15 +425,17 @@ def root():
 def health():
     with db() as con:
         con.execute("SELECT 1")
-    return {"status": "ok", "database": "sqlite"}
+    return {"status": "ok", "database": "postgresql" if DATABASE_URL else "sqlite"}
 
 
 @app.post("/auth/register", status_code=201)
 def register(data: Register):
     try:
         with db() as con:
-            cur = con.execute("INSERT INTO users(name,email,password_hash,role,phone,address,created_at) VALUES(?,?,?,?,?,?,?)",
-                (data.nome.strip(), data.email.strip().lower(), hash_password(data.senha), "usuario", data.telefone, data.endereco, now()))
+            cur = con.execute("INSERT INTO users(name,email,password_hash,role,phone,address,cpf,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (data.nome.strip(), data.email.strip().lower(), hash_password(data.senha), "usuario", data.telefone, data.endereco, re.sub(r"\D", "", data.cpf), now()))
+            if not re.sub(r"\D", "", data.cpf):
+                con.execute("UPDATE users SET cpf=? WHERE id=?", (test_cpf(cur.lastrowid), cur.lastrowid))
             row = con.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail="E-mail já cadastrado") from exc
@@ -271,8 +444,10 @@ def register(data: Register):
 
 @app.post("/auth/login")
 def login(data: Login):
+    identifier = data.email.strip()
+    digits = re.sub(r"\D", "", identifier)
     with db() as con:
-        row = con.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE AND active=1", (data.email.strip(),)).fetchone()
+        row = con.execute("SELECT * FROM users WHERE (LOWER(email)=? OR cpf=?) AND active=1", (identifier.lower(), digits)).fetchone()
     if row is None or not check_password(data.senha, row["password_hash"]):
         raise HTTPException(status_code=401, detail="E-mail ou senha inválidos")
     return {"access_token": create_token(row["id"]), "token_type": "bearer", "usuario": public_user(row)}
@@ -286,7 +461,7 @@ def me(user: sqlite3.Row = Depends(current_user)):
 @app.patch("/auth/me")
 def update_me(data: ProfileUpdate, user: sqlite3.Row = Depends(current_user)):
     values = data.model_dump(exclude_unset=True)
-    fields = {"nome": "name", "email": "email", "senha": "password_hash", "telefone": "phone", "endereco": "address"}
+    fields = {"nome": "name", "email": "email", "cpf": "cpf", "senha": "password_hash", "telefone": "phone", "endereco": "address", "caminhao": "vehicle"}
     updates = []
     params: list[Any] = []
     for key, value in values.items():
@@ -317,8 +492,10 @@ def create_access(data: AccessCreate, _: sqlite3.Row = Depends(require_role("adm
         raise HTTPException(status_code=422, detail="Perfil inválido")
     try:
         with db() as con:
-            cur = con.execute("INSERT INTO users(name,email,password_hash,role,phone,address,vehicle,created_at) VALUES(?,?,?,?,?,?,?,?)",
-            (data.nome.strip(), data.email.strip().lower(), hash_password(data.senha), data.tipo, data.telefone, data.endereco, data.caminhao, now()))
+            cur = con.execute("INSERT INTO users(name,email,password_hash,role,phone,address,vehicle,cpf,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (data.nome.strip(), data.email.strip().lower(), hash_password(data.senha), data.tipo, data.telefone, data.endereco, data.caminhao, re.sub(r"\D", "", data.cpf), now()))
+            if not re.sub(r"\D", "", data.cpf):
+                con.execute("UPDATE users SET cpf=? WHERE id=?", (test_cpf(cur.lastrowid), cur.lastrowid))
             row = con.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail="E-mail já cadastrado") from exc
@@ -334,11 +511,11 @@ def update_access(user_id: int, data: AccessUpdate, admin: sqlite3.Row = Depends
         values = data.model_dump(exclude_unset=True)
         tipo = values.pop("tipo", None)
         ativo = values.pop("ativo", None)
-        fields = {"nome": "name", "email": "email", "senha": "password_hash", "telefone": "phone", "endereco": "address", "caminhao": "vehicle"}
+        fields = {"nome": "name", "email": "email", "cpf": "cpf", "senha": "password_hash", "telefone": "phone", "endereco": "address", "caminhao": "vehicle"}
         sets, params = [], []
         for key, value in values.items():
             sets.append(f"{fields[key]}=?")
-            params.append(hash_password(value) if key == "senha" else value)
+            params.append(hash_password(value) if key == "senha" else re.sub(r"\D", "", value) if key == "cpf" else value)
         if tipo is not None:
             if tipo not in ROLES:
                 raise HTTPException(status_code=422, detail="Perfil inválido")
@@ -389,23 +566,25 @@ def routes(user: sqlite3.Row = Depends(current_user)):
 
 @app.post("/routes", status_code=201)
 def create_route(data: RouteInput, _: sqlite3.Row = Depends(require_role("adm"))):
+    geometry = data.geometria if len(data.geometria) > 1 else plan_route_geometry(data.ruas, data.bairro)
     with db() as con:
         if data.motorista_id is not None and not con.execute("SELECT 1 FROM users WHERE id=? AND role='motorista' AND active=1", (data.motorista_id,)).fetchone():
             raise HTTPException(status_code=422, detail="Motorista inválido")
-        cur = con.execute("INSERT INTO routes(name,neighborhood,streets,weekdays,schedule,driver_id,active,created_at) VALUES(?,?,?,?,?,?,?,?)",
-            (data.nome, data.bairro, json.dumps(data.ruas), json.dumps(data.dias_semana), data.horario, data.motorista_id, int(data.ativo), now()))
+        cur = con.execute("INSERT INTO routes(name,neighborhood,streets,geometry,weekdays,schedule,driver_id,active,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (data.nome, data.bairro, json.dumps(data.ruas), json.dumps(geometry), json.dumps(data.dias_semana), data.horario, data.motorista_id, int(data.ativo), now()))
         return get_route(con, cur.lastrowid)
 
 
 @app.put("/routes/{route_id}")
 def edit_route(route_id: int, data: RouteInput, _: sqlite3.Row = Depends(require_role("adm"))):
+    geometry = data.geometria if len(data.geometria) > 1 else plan_route_geometry(data.ruas, data.bairro)
     with db() as con:
         exists = con.execute("SELECT 1 FROM routes WHERE id=?", (route_id,)).fetchone()
         if not exists: raise HTTPException(status_code=404, detail="Rota não encontrada")
         if data.motorista_id is not None and not con.execute("SELECT 1 FROM users WHERE id=? AND role='motorista' AND active=1", (data.motorista_id,)).fetchone():
             raise HTTPException(status_code=422, detail="Motorista inválido")
-        con.execute("UPDATE routes SET name=?,neighborhood=?,streets=?,weekdays=?,schedule=?,driver_id=?,active=? WHERE id=?",
-            (data.nome, data.bairro, json.dumps(data.ruas), json.dumps(data.dias_semana), data.horario, data.motorista_id, int(data.ativo), route_id))
+        con.execute("UPDATE routes SET name=?,neighborhood=?,streets=?,geometry=?,weekdays=?,schedule=?,driver_id=?,active=? WHERE id=?",
+            (data.nome, data.bairro, json.dumps(data.ruas), json.dumps(geometry), json.dumps(data.dias_semana), data.horario, data.motorista_id, int(data.ativo), route_id))
         return get_route(con, route_id)
 
 
@@ -490,14 +669,14 @@ def latest_location(route_id: int | None = None, _: sqlite3.Row = Depends(curren
 def active_locations(_: sqlite3.Row = Depends(require_role("adm"))):
     with db() as con:
         rows = con.execute("""
-          SELECT l.*, cr.route_id, r.name AS route_name, u.name AS driver_name
+          SELECT l.*, cr.id AS run_id, cr.route_id, r.name AS route_name, r.geometry AS route_geometry, u.name AS driver_name
           FROM collection_runs cr
           JOIN routes r ON r.id=cr.route_id
           JOIN users u ON u.id=cr.driver_id
-          JOIN locations l ON l.id=(SELECT id FROM locations WHERE run_id=cr.id ORDER BY recorded_at DESC LIMIT 1)
+          LEFT JOIN locations l ON l.id=(SELECT id FROM locations WHERE run_id=cr.id ORDER BY recorded_at DESC LIMIT 1)
           WHERE cr.status='em_andamento'
         """).fetchall()
-    return [dict(row) for row in rows]
+    return [{**dict(row), "route_geometry": json.loads(row["route_geometry"] or "[]")} for row in rows]
 
 
 @app.get("/locations/history/{run_id}")
@@ -556,6 +735,48 @@ def update_special_request(request_id: int, data: SpecialRequestUpdate, user: sq
         cur = con.execute(f"UPDATE special_requests SET {','.join(sets)} WHERE id=?" if sets else "SELECT id FROM special_requests WHERE id=?", params)
         row = con.execute("SELECT * FROM special_requests WHERE id=?", (request_id,)).fetchone()
     if row is None: raise HTTPException(status_code=404, detail="Solicitação não encontrada")
+    return dict(row)
+
+
+@app.get("/support/messages")
+def support_messages(usuario_id: int | None = None, user: sqlite3.Row = Depends(current_user)):
+    if user["role"] == "adm":
+        with db() as con:
+            if usuario_id is None:
+                rows = con.execute("""SELECT m.*,u.name AS thread_name,u.email AS thread_email,u.cpf AS thread_cpf,
+                    s.name AS sender_name,s.role AS sender_role FROM support_messages m
+                    JOIN users u ON u.id=m.thread_user_id JOIN users s ON s.id=m.sender_id
+                    ORDER BY m.created_at ASC LIMIT 1000""").fetchall()
+            else:
+                rows = con.execute("""SELECT m.*,u.name AS thread_name,u.email AS thread_email,u.cpf AS thread_cpf,
+                    s.name AS sender_name,s.role AS sender_role FROM support_messages m
+                    JOIN users u ON u.id=m.thread_user_id JOIN users s ON s.id=m.sender_id
+                    WHERE m.thread_user_id=? ORDER BY m.created_at ASC LIMIT 500""", (usuario_id,)).fetchall()
+    else:
+        with db() as con:
+            rows = con.execute("""SELECT m.*,u.name AS thread_name,u.email AS thread_email,u.cpf AS thread_cpf,
+                s.name AS sender_name,s.role AS sender_role FROM support_messages m
+                JOIN users u ON u.id=m.thread_user_id JOIN users s ON s.id=m.sender_id
+                WHERE m.thread_user_id=? ORDER BY m.created_at ASC LIMIT 500""", (user["id"],)).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.post("/support/messages", status_code=201)
+def send_support_message(data: SupportMessageInput, user: sqlite3.Row = Depends(current_user)):
+    if user["role"] == "adm":
+        thread_user_id = data.usuario_id
+        if thread_user_id is None:
+            raise HTTPException(status_code=422, detail="Informe a conta atendida")
+        with db() as con:
+            target = con.execute("SELECT role FROM users WHERE id=? AND active=1", (thread_user_id,)).fetchone()
+            if target is None or target["role"] == "adm":
+                raise HTTPException(status_code=404, detail="Conta de usu?rio ou motorista n?o encontrada")
+    else:
+        thread_user_id = user["id"]
+    with db() as con:
+        cur = con.execute("INSERT INTO support_messages(thread_user_id,sender_id,body,created_at) VALUES(?,?,?,?)",
+            (thread_user_id, user["id"], data.mensagem.strip(), now()))
+        row = con.execute("SELECT * FROM support_messages WHERE id=?", (cur.lastrowid,)).fetchone()
     return dict(row)
 
 

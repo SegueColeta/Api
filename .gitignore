@@ -5,3 +5,5 @@ segue_coleta.db
 segue_coleta.db-shm
 segue_coleta.db-wal
 *.log
+.vercel
+.env*
