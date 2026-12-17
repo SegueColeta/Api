@@ -20,7 +20,7 @@ from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
-from vercel.blob import AsyncBlobClient, BlobClient
+from vercel.blob import BlobClient
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.responses import Response, StreamingResponse
@@ -75,7 +75,7 @@ def save_special_image(image_value: str, request_id: int, *, enforce_size_limit:
     return f"blob:{blob.pathname}"
 
 
-async def image_response(image_data: str) -> Response:
+def image_response(image_data: str) -> Response:
     """Serve private Blob images or images saved by older app versions."""
     if not image_data:
         raise HTTPException(status_code=404, detail="Imagem n?o encontrada")
@@ -84,7 +84,7 @@ async def image_response(image_data: str) -> Response:
         if not pathname.startswith("special-collections/"):
             raise HTTPException(status_code=404, detail="Imagem n?o encontrada")
         try:
-            result = await AsyncBlobClient().get(pathname, access="private")
+            result = BlobClient().get(pathname, access="private")
         except Exception as exc:
             raise HTTPException(status_code=503, detail="N?o foi poss?vel carregar a imagem") from exc
         if result is None or result.status_code != 200 or result.stream is None:
@@ -856,14 +856,14 @@ def list_special_requests(user: sqlite3.Row = Depends(current_user)):
 
 
 @app.get("/special-collections/{request_id}/image")
-async def get_special_request_image(request_id: int, user: sqlite3.Row = Depends(current_user)):
+def get_special_request_image(request_id: int, user: sqlite3.Row = Depends(current_user)):
     with db() as con:
         row = con.execute("SELECT user_id,image_data FROM special_requests WHERE id=?", (request_id,)).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Imagem n?o encontrada")
     if user["role"] != "adm" and int(row["user_id"]) != int(user["id"]):
         raise HTTPException(status_code=403, detail="Voc? n?o tem acesso a esta imagem")
-    return await image_response(row["image_data"])
+    return image_response(row["image_data"])
 
 
 @app.post("/special-collections", status_code=201)
