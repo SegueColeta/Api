@@ -20,10 +20,10 @@ from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
-from vercel.blob import BlobClient
+from vercel.blob import sync as blob_store
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -69,7 +69,7 @@ def save_special_image(image_value: str, request_id: int, *, enforce_size_limit:
     extension = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}[mime]
     pathname = f"special-collections/{request_id}.{secrets.token_hex(12)}.{extension}"
     try:
-        blob = BlobClient().put(pathname, content, access="private", content_type=mime)
+        blob = blob_store.put_blob(pathname, content, access="private", content_type=mime)
     except Exception as exc:
         raise HTTPException(status_code=503, detail="N?o foi poss?vel armazenar a imagem no Vercel Blob") from exc
     return f"blob:{blob.pathname}"
@@ -84,12 +84,12 @@ def image_response(image_data: str) -> Response:
         if not pathname.startswith("special-collections/"):
             raise HTTPException(status_code=404, detail="Imagem n?o encontrada")
         try:
-            result = BlobClient().get(pathname, access="private")
+            result = blob_store.get_blob(pathname, access="private")
         except Exception as exc:
             raise HTTPException(status_code=503, detail="N?o foi poss?vel carregar a imagem") from exc
-        if result is None or result.status_code != 200 or result.stream is None:
+        if result is None:
             raise HTTPException(status_code=404, detail="Imagem n?o encontrada")
-        return StreamingResponse(result.stream, media_type=result.blob.content_type or "application/octet-stream", headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+        return Response(result.body, media_type=result.metadata.content_type or "application/octet-stream", headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
     value = image_data
     mime = "image/jpeg"
     if value.startswith("data:image/") and "," in value:
@@ -892,7 +892,7 @@ def edit_special_request(request_id: int, data: SpecialRequestEdit, user: sqlite
         row = con.execute("SELECT * FROM special_requests WHERE id=?", (request_id,)).fetchone()
     if old_image.startswith("blob:") and old_image != image_ref:
         try:
-            BlobClient().delete(old_image[5:])
+            blob_store.delete_blob(old_image[5:])
         except Exception:
             pass
     return dict(row)
@@ -908,7 +908,7 @@ def delete_special_request(request_id: int, user: sqlite3.Row = Depends(require_
     image_data = row["image_data"] or ""
     if image_data.startswith("blob:"):
         try:
-            BlobClient().delete(image_data[5:])
+            blob_store.delete_blob(image_data[5:])
         except Exception:
             pass
 
